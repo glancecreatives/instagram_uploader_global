@@ -1,0 +1,87 @@
+name: Instagram Uploader
+
+on:
+  schedule:
+    # 07:00 WIB (00:00 UTC) and 18:00 WIB (11:00 UTC)
+    - cron: "0 0 * * *"
+    - cron: "0 11 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode"
+        required: true
+        default: "pm"
+        type: choice
+        options:
+          - am
+          - pm
+          - both
+
+jobs:
+  morning_subset:
+    name: Morning run (EXCLUDE evening-only accounts)
+    if: >
+      (github.event_name == 'schedule' && github.event.schedule == '0 0 * * *') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.mode == 'am' || inputs.mode == 'both'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: python -m pip install -r requirements.txt
+
+      - name: Run uploader (AM subset)
+        run: python main.py
+        env:
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          SHEET_NAME: posts
+          GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
+
+          # AM: all accounts EXCEPT the "evening-only" accounts
+          ACCOUNTS_JSON: ${{ secrets.ACCOUNTS_JSON_AM }}
+
+          ENABLE_IG_POSTING: ${{ vars.ENABLE_IG_POSTING || 'true' }}
+          ENABLE_CAPTION_GEN: ${{ vars.ENABLE_CAPTION_GEN || 'true' }}
+
+          AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          AZURE_OPENAI_DEPLOYMENT: ${{ secrets.AZURE_OPENAI_DEPLOYMENT }}
+          AZURE_OPENAI_API_VERSION: ${{ vars.AZURE_OPENAI_API_VERSION || '2024-06-01' }}
+
+  evening_all:
+    name: Evening run (ALL accounts)
+    if: >
+      (github.event_name == 'schedule' && github.event.schedule == '0 11 * * *') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.mode == 'pm' || inputs.mode == 'both'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: python -m pip install -r requirements.txt
+
+      - name: Run uploader (PM all)
+        run: python main.py
+        env:
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          SHEET_NAME: posts
+          GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
+
+          # PM: all accounts (including evening-only)
+          ACCOUNTS_JSON: ${{ secrets.ACCOUNTS_JSON }}
+
+          ENABLE_IG_POSTING: ${{ vars.ENABLE_IG_POSTING || 'true' }}
+          ENABLE_CAPTION_GEN: ${{ vars.ENABLE_CAPTION_GEN || 'true' }}
+
+          AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          AZURE_OPENAI_DEPLOYMENT: ${{ secrets.AZURE_OPENAI_DEPLOYMENT }}
+          AZURE_OPENAI_API_VERSION: ${{ vars.AZURE_OPENAI_API_VERSION || '2024-06-01' }}
