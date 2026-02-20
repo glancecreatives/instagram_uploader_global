@@ -95,7 +95,7 @@ def a1(cols: str) -> str:
 # ======== Header & Index Mapping (18 kolom: A..R) ========
 HEADER = [
     "account_handle",   # A  (0)
-    "title",            # B  (1)  <-- pindah ke kolom B
+    "title",            # B  (1)
     "video_url",        # C  (2)
     "content_tag",      # D  (3)
     "lang",             # E  (4)
@@ -154,6 +154,19 @@ def is_video_url_ok(url: str) -> bool:
     except Exception:
         return False
 
+def unwrap_retry_error(e: Exception) -> str:
+    """
+    If Tenacity RetryError wraps the real IGError, unwrap to show the underlying message.
+    """
+    try:
+        from tenacity import RetryError
+        if isinstance(e, RetryError) and getattr(e, "last_attempt", None):
+            inner = e.last_attempt.exception()
+            return f"{type(inner).__name__}: {inner}"
+    except Exception:
+        pass
+    return f"{type(e).__name__}: {e}"
+
 # ========= Instagram Clients (real/mock) =========
 if ENABLE_IG_POSTING:
     from instagram_client import create_container, poll_status, publish_container
@@ -161,26 +174,36 @@ else:
     log.warning("Running in MOCK mode (ENABLE_IG_POSTING=false). No real uploads will be made.")
     from mock_instagram_client import create_container, poll_status, publish_container
 
-# ========= Caption Generation from TITLE =========
-def gen_caption_tags_from_title(title: str, context: Dict[str, Any], lang="id") -> Dict[str, str]:
+# ========= Caption Generation from TITLE (ENGLISH) =========
+def gen_caption_tags_from_title(title: str, context: Dict[str, Any], lang="en") -> Dict[str, str]:
     """
-    Generate caption + hashtags dari title (tanpa link URL apapun di hasil akhir)
+    Generate caption + hashtags from title (final result must not contain any URLs).
+    English version: casual, friendly, slightly witty, emojis ok.
     """
     def _remove_links(text: str) -> str:
-        # Hapus semua bentuk link umum: http, https, www, bit.ly, t.co, dsb.
-        return re.sub(r'https?://\S+|www\.\S+', '', text).strip()
+        # Remove common URLs (http/https/www) + clean up spacing
+        text = re.sub(r'https?://\S+|www\.\S+', '', text)
+        text = re.sub(r"[ \t]+", " ", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
 
     def _fallback():
-        base = (title or context.get("tag","")).strip()
-        caption = (f"{base}\n\n"
-                   f"Yang setuju komen 🙌 — follow buat konten seru lainnya! 🚀")
+        base = (title or context.get("tag","")).strip() or "New video!"
+        caption = (
+            f"{base} 😄\n\n"
+            f"Drop a comment if you agree 👇 and follow for more! 🚀"
+        )
         words = re.findall(r"[A-Za-z0-9]+", base.lower())
         uniq = []
         for w in words:
-            if len(w) < 3: continue
-            if w not in uniq: uniq.append(w)
-        tags = ["#reels", "#instagram", "#fyp", "#content"]
-        tags = " ".join(["#"+w for w in uniq[:8]] + tags)
+            if len(w) < 3:
+                continue
+            if w not in uniq:
+                uniq.append(w)
+
+        # 8–12 tags; keep some defaults
+        tags = ["#reels", "#viral", "#fyp", "#trending", "#AIVideo"]
+        tags = " ".join(["#" + w for w in uniq[:7]] + tags)
         return {"caption": _remove_links(caption), "hashtags": _remove_links(tags)}
 
     if not ENABLE_CAPTION_GEN or not (_aoai_available and AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_API_KEY and AZURE_OPENAI_DEPLOYMENT):
@@ -192,18 +215,22 @@ def gen_caption_tags_from_title(title: str, context: Dict[str, Any], lang="id") 
             api_version=AZURE_OPENAI_API_VERSION,
             azure_endpoint=AZURE_OPENAI_ENDPOINT,
         )
+
+        # Force English output + no links
         prompt = f"""
-Kamu social media copywriter.
-Gaya: informal, santai, sedikit lucu, gunakan emoji seperlunya. Bahasa {lang}.
-Buat caption maksimal 2 kalimat + 1 baris CTA yang mengundang user untuk comment, share, atau like video.
-JANGAN masukkan link apa pun dalam caption atau hashtag.
-Di baris terakhir tambahkan 5 hashtag relevan (format "#tag1 #tag2 ...").
-Ambil kata kunci di judul untuk jadi hashtag.
-Pakai #AIVideo sebagai hashtag default. Empat lainnya, sesuaikan dengan judul.
-Judul video: {title}
-Konteks (opsional): {json.dumps(context, ensure_ascii=False)}
-Balas DALAM FORMAT JSON murni:
-{{"caption": "...", "hashtags": "#tag1 #tag2 ..."}}
+You are an Instagram Reels copywriter.
+Write in ENGLISH. Style: casual, friendly, slightly witty, add a few emojis.
+Make: max 2 sentences + 1 CTA line encouraging comment/share/like.
+DO NOT include any URLs/links (no http/https/www, no "link in bio").
+Hashtags: put 8-12 relevant hashtags (space-separated).
+Always include #AIVideo.
+Use keywords from the title for hashtags.
+
+Title: {title}
+Optional context: {json.dumps(context, ensure_ascii=False)}
+
+Reply as STRICT JSON only:
+{{"caption":"...","hashtags":"#tag1 #tag2 ..."}}
 """
         resp = client.chat.completions.create(
             model=AZURE_OPENAI_DEPLOYMENT,
@@ -214,8 +241,8 @@ Balas DALAM FORMAT JSON murni:
         text = (resp.choices[0].message.content or "").strip()
         try:
             data = json.loads(re.search(r"\{.*\}", text, re.S).group(0))
-            caption = _remove_links(data.get("caption", "").strip())
-            hashtags = _remove_links(data.get("hashtags", "").strip())
+            caption = _remove_links(str(data.get("caption", "")).strip())
+            hashtags = _remove_links(str(data.get("hashtags", "")).strip())
             return {"caption": caption, "hashtags": hashtags}
         except Exception:
             caption = _remove_links(text)
@@ -272,15 +299,21 @@ def main():
         title = row[IDX["title"]].strip()
         video_url = row[IDX["video_url"]].strip()
         content_tag = row[IDX["content_tag"]].strip()
-        lang = row[IDX["lang"]].strip() or acc.get("language", "id")
+
+        # For the global/English repo: default to English unless explicitly provided
+        lang = (row[IDX["lang"]].strip() or acc.get("language", "en") or "en").lower()
+
         ig_user_id = acc.get("ig_user_id", "")
         token = acc.get("page_access_token", "")
 
         if not is_video_url_ok(video_url):
             row[IDX["status"]] = "FAILED"
-            row[IDX["error_message"]] = "Video URL tidak dapat diakses sebagai video (mp4/stream)."
+            row[IDX["error_message"]] = "Video URL is not accessible/streamable as a video (mp4/stream)."
             update_row(row_idx, row)
-            log.error(f"{handle}: video_url tidak valid/streamable: {video_url}")
+            log.error(f"{handle}: invalid/unstable video_url: {video_url}")
+            # If live posting is enabled, you may want to fail fast:
+            if ENABLE_IG_POSTING:
+                raise SystemExit(1)
             continue
 
         idem = idempotency_key(handle, video_url, slot)
@@ -297,32 +330,42 @@ def main():
         try:
             ctx = {"handle": handle, "slot": slot, "tag": content_tag, "video_url": video_url}
             cap = gen_caption_tags_from_title(title=title or content_tag, context=ctx, lang=lang)
-            caption_final = (cap["caption"].strip() + ("\n\n" + cap["hashtags"].strip() if cap["hashtags"].strip() else "")).strip()
+
+            # Ensure caption contains NO links
+            caption_only = cap["caption"].strip()
+            hashtags_only = cap.get("hashtags", "").strip()
+
+            caption_final = (caption_only + ("\n\n" + hashtags_only if hashtags_only else "")).strip()
 
             creation_id = create_container(ig_user_id, token, video_url, caption_final)
             poll_status(creation_id, token)
             pub = publish_container(ig_user_id, token, creation_id)
 
             row[IDX["status"]] = "PUBLISHED"
-            row[IDX["caption_generated"]] = caption_final
-            row[IDX["hashtags"]] = cap.get("hashtags", "")
+            row[IDX["caption_generated"]] = caption_only
+            row[IDX["hashtags"]] = hashtags_only
             row[IDX["creation_id"]] = creation_id
             row[IDX["ig_media_id"]] = pub.get("media_id", "")
             row[IDX["permalink"]] = pub.get("permalink", "")
             row[IDX["published_at"]] = now_utc_iso()
+            row[IDX["error_message"]] = ""
             row[IDX["retries"]] = "0"
             update_row(row_idx, row)
             log.info(f"{handle} published: {row[IDX['permalink']] or '(mock)'}")
 
         except Exception as e:
             row[IDX["status"]] = "FAILED"
-            row[IDX["error_message"]] = str(e)
+            row[IDX["error_message"]] = unwrap_retry_error(e)
             try:
                 row[IDX["retries"]] = str(int(row[IDX["retries"]] or "0") + 1)
             except Exception:
                 row[IDX["retries"]] = "1"
             update_row(row_idx, row)
-            log.exception(f"Failed {handle}: {e}")
+            log.exception(f"Failed {handle}: {row[IDX['error_message']]}")
+
+            # IMPORTANT: fail workflow on real posting errors so Actions isn't "green but failed"
+            if ENABLE_IG_POSTING:
+                raise
 
         time.sleep(2)
 
